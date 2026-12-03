@@ -98,6 +98,14 @@ def build_command(action, p, slug):
     if action == "read_file":
         return _lf("read-file", *i, "--show", num("show", 0), "--file", p["file"],
                    *(["--url", p["url"]] if p.get("url") else [])), f"Read uploaded exhibitor list for show {p['show']}"
+    if action == "research_batch":
+        args = ["research-profiles", "--batch", num("batch", 0)]
+        for flag in ("regenerate", "refresh"):
+            if p.get(flag):
+                args.append(f"--{flag}")
+        if p.get("item"):
+            args += ["--item", num("item", 0)]
+        return _lf(*args), f"Profile messages: batch {p['batch']}"
     if action == "claude_personas":
         return _claude(f'/find-leads {p["name"]} --geo "{p.get("geo") or "India + export markets"}"\n\n{HEADLESS_NOTE} '
                        "Do Step 0 and Step 1 up to and including `./lf set-icp`. Do NOT run `./lf approve-icp`: the "
@@ -726,6 +734,180 @@ def help_continue(slug):
                 (json.dumps(result), db.now(), ind["id"]))
     con.commit()
     return jsonify({"job": start_job("pipeline", {}, slug)})
+
+
+# ---------------- profile messages (LinkedIn profiles + system prompt -> a message per person) ----------------
+def _research_job(con, bid):
+    """The running job of this batch, if any (jobs.industry holds 'research:<id>')."""
+    return con.execute("SELECT id FROM jobs WHERE industry=? AND status IN ('running','stopping') ORDER BY id DESC",
+                       (f"research:{bid}",)).fetchone()
+
+
+def _start_research(bid, **flags):
+    return start_job("research_batch", {"batch": bid, **flags}, f"research:{bid}")
+
+
+def _batch_row(con, bid):
+    b = con.execute("SELECT * FROM research_batches WHERE id=?", (bid,)).fetchone()
+    if not b:
+        abort(404)
+    return b
+
+
+def _batch_summary(con, b):
+    from . import research
+    job = _research_job(con, b["id"])
+    last = con.execute("SELECT id FROM jobs WHERE industry=? ORDER BY id DESC LIMIT 1", (f"research:{b['id']}",)).fetchone()
+    return {"id": b["id"], "last_job": last["id"] if last else None, "name": b["name"], "model": b["model"], "depth": b["depth"], "created_at": b["created_at"],
+            "counts": research.batch_counts(con, b["id"]), "job": job["id"] if job else None}
+
+
+@app.get("/api/research/prompts")
+def research_prompts():
+    from . import research
+    return jsonify(research.list_prompts(_con()))
+
+
+@app.put("/api/research/prompts")
+def research_save_prompt():
+    from . import research
+    p = request.get_json(force=True)
+    try:
+        research.save_prompt(_con(), p.get("name"), p.get("text"))
+    except ValueError as e:
+        abort(400, str(e))
+    return jsonify(research.list_prompts(_con()))
+
+
+@app.delete("/api/research/prompts")
+def research_delete_prompt():
+    from . import research
+    research.delete_prompt(_con(), request.args.get("name"))
+    return jsonify(research.list_prompts(_con()))
+
+
+@app.put("/api/research/current")
+def research_current():
+    """The editor's text, kept as you type: an unsaved prompt is still there next time."""
+    from . import research
+    try:
+        research.remember_current(_con(), (request.get_json(force=True) or {}).get("text"))
+    except ValueError as e:
+        abort(400, str(e))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/research/estimate")
+def research_estimate():
+    from . import research
+    p = request.get_json(force=True)
+    urls, rejected = research.parse_urls(p.get("urls"))
+    depth = p.get("depth") if p.get("depth") in research.DEPTH else "standard"
+    return jsonify({"profiles": len(urls), "rejected": rejected, "max": research.MAX_PROFILES,
+                    **research.estimate(len(urls), depth)})
+
+
+@app.get("/api/research/batches")
+def research_batches():
+    con = _con()
+    return jsonify([_batch_summary(con, b) for b in con.execute("SELECT * FROM research_batches ORDER BY id DESC LIMIT 60")])
+
+
+@app.post("/api/research/batches")
+def research_new_batch():
+    from . import research
+    p = request.get_json(force=True)
+    urls, rejected = research.parse_urls(p.get("urls"))
+    con = _con()
+    try:
+        bid = research.create_batch(con, urls, p.get("prompt"), p.get("model") or "standard",
+                                    p.get("depth") or "standard", p.get("name"))
+    except ValueError as e:
+        abort(400, str(e))
+    return jsonify({"batch": bid, "job": _start_research(bid), "rejected": rejected})
+
+
+@app.get("/api/research/batches/<int:bid>")
+def research_batch(bid):
+    from . import research
+    con = _con()
+    b = _batch_row(con, bid)
+    return jsonify({**_batch_summary(con, b), "prompt": b["prompt"],
+                    "items": [research.item_view(con, r) for r in
+                              con.execute("SELECT * FROM research_items WHERE batch_id=? ORDER BY id", (bid,))]})
+
+
+@app.get("/api/research/items/<int:iid>")
+def research_item(iid):
+    from . import research
+    con = _con()
+    r = con.execute("SELECT * FROM research_items WHERE id=?", (iid,)).fetchone()
+    if not r:
+        abort(404)
+    return jsonify(research.item_view(con, r, full=True))
+
+
+@app.post("/api/research/batches/<int:bid>/run")
+def research_run(bid):
+    """Continue unfinished people; regenerate=true rewrites everyone with `prompt` (research kept); refresh=true
+    researches again too. A new prompt/model/depth given here replaces the batch's."""
+    from . import research
+    con = _con()
+    b = _batch_row(con, bid)
+    if _research_job(con, bid):
+        abort(409, "this batch is already running")
+    p = request.get_json(force=True) or {}
+    try:
+        prompt = research.clean_prompt(p["prompt"]) if p.get("prompt") else None
+    except ValueError as e:
+        abort(400, str(e))
+    flags = {k: True for k in ("regenerate", "refresh") if p.get(k)}
+    if p.get("item"):
+        # one person rewritten with the prompt in the box: kept on that person, the batch's prompt stays as it is
+        flags["item"] = int(p["item"])
+        if prompt:
+            con.execute("UPDATE research_items SET prompt_override=? WHERE id=? AND batch_id=?",
+                        (None if prompt == b["prompt"] else prompt, flags["item"], bid))
+    else:
+        model = p.get("model") if p.get("model") in research.MODELS else b["model"]
+        depth = p.get("depth") if p.get("depth") in research.DEPTH else b["depth"]
+        con.execute("UPDATE research_batches SET prompt=?, model=?, depth=? WHERE id=?",
+                    (prompt or b["prompt"], model, depth, bid))
+        if prompt and (p.get("regenerate") or p.get("refresh")):
+            con.execute("UPDATE research_items SET prompt_override=NULL WHERE batch_id=?", (bid,))   # everyone alike again
+    con.commit()
+    if prompt:
+        research.remember_current(con, prompt)
+    return jsonify({"job": _start_research(bid, **flags)})
+
+
+@app.post("/api/research/batches/<int:bid>/stop")
+def research_stop(bid):
+    con = _con()
+    job = _research_job(con, bid)
+    return stop_job(job["id"]) if job else jsonify({"stopping": False})
+
+
+@app.delete("/api/research/batches/<int:bid>")
+def research_delete(bid):
+    from . import research
+    con = _con()
+    _batch_row(con, bid)
+    if _research_job(con, bid):
+        abort(409, "stop the batch before deleting it")
+    research.delete_batch(con, bid)
+    return jsonify({"deleted": True})
+
+
+@app.get("/api/research/batches/<int:bid>/csv")
+def research_csv(bid):
+    from . import research
+    from flask import Response
+    con = _con()
+    b = _batch_row(con, bid)
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", b["name"] or f"batch{bid}")[:50]
+    return Response(research.batch_csv(con, bid), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="messages_{name}.csv"'})
 
 
 @app.get("/api/credits")

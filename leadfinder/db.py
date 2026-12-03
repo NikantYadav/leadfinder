@@ -72,6 +72,17 @@ CREATE TABLE IF NOT EXISTS credit_usage (
 CREATE TABLE IF NOT EXISTS fetch_log (
   url TEXT PRIMARY KEY, path TEXT, method TEXT, status TEXT, chars INTEGER, at TEXT);
 
+-- Profile messages (research a LinkedIn profile, write a message from the user's saved prompt). Standalone: these
+-- tables are not linked to searches, people or the leads Excel.
+CREATE TABLE IF NOT EXISTS research_batches (
+  id INTEGER PRIMARY KEY, name TEXT, prompt TEXT, model TEXT, depth TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS research_items (
+  id INTEGER PRIMARY KEY, batch_id INTEGER, url TEXT, slug TEXT,
+  status TEXT DEFAULT 'queued',     -- queued | researching | writing | done | failed
+  name TEXT, headline TEXT, dossier_json TEXT, output TEXT, error TEXT, prompt_used TEXT, prompt_override TEXT,
+  researched_at TEXT, written_at TEXT, UNIQUE(batch_id, slug));
+CREATE INDEX IF NOT EXISTS ix_research_items_batch ON research_items(batch_id);
+
 CREATE TABLE IF NOT EXISTS tracker (
   person_id INTEGER PRIMARY KEY, status TEXT, channel TEXT, last_contacted TEXT, interview_date TEXT,
   pain_confirmed TEXT, notes TEXT, updated_at TEXT);
@@ -89,6 +100,7 @@ MIGRATIONS = [  # (table, column, type) added after the first release
     ("industries", "persona_text", "TEXT"), ("industries", "options_json", "TEXT"),
     ("post_candidates", "author_headline", "TEXT"), ("post_candidates", "author_url", "TEXT"),
     ("post_candidates", "posted_at", "TEXT"),
+    ("research_items", "prompt_override", "TEXT"),  # a single person rewritten with a different prompt
     ("shows", "origin", "TEXT"),  # NULL/research = a core show of the search; evidence = a company's other show
 ]
 

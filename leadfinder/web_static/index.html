@@ -117,6 +117,13 @@ details.more{text-align:left;margin-top:14px;border:1px solid var(--line);border
 @keyframes shim{to{background-position:-200% 0}}
 .attn{border-left:4px solid var(--warn);background:var(--warn-soft);border-radius:12px;padding:12px 14px;margin-bottom:6px}.attn b{display:block;margin-bottom:4px}.attn ul{margin:0;padding-left:18px}
 .src{font-size:10.5px;padding:1px 6px;border-radius:6px;background:var(--soft);color:var(--muted);margin-left:6px}
+.rcard{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-top:12px;background:var(--panel)}
+.rcard .rtop{display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap}.rcard .rtop>div:first-child{flex:1;min-width:0}
+.rout{white-space:pre-wrap;line-height:1.55;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:10px 0 6px;font-size:14px}
+.rout.stale{border-style:dashed}.steprow{display:grid;grid-template-columns:18px 170px 1fr;gap:8px;font-size:12.5px;padding:3px 0}
+.rsrc a{display:block;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rbar{height:6px;border-radius:6px;background:var(--soft);overflow:hidden;margin:8px 0}.rbar i{display:block;height:100%;background:var(--accent)}
+textarea.mono{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;min-height:190px}
 .modal .card{max-height:92vh;overflow:auto}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;place-items:center;z-index:40;padding:16px}.modal .card{max-width:640px;width:100%}
 </style>
@@ -126,6 +133,7 @@ details.more{text-align:left;margin-top:14px;border:1px solid var(--line);border
   <aside class="side">
     <div class="brand">Enfolo Lead Finder<span>Find people to interview</span></div>
     <button class="btn" id="newbtn">+ New search</button>
+    <button class="btn ghost" id="researchBtn" title="Give LinkedIn profiles and a prompt; get a researched message for each person">✉ Profile messages</button>
     <div class="muted small" style="padding:6px 6px 0">Your searches</div>
     <div class="slist" id="slist"></div>
     <div class="sidefoot">
@@ -174,6 +182,7 @@ async function loadSearches(){
 function go(view, slug){ S.view = view; if (slug && slug !== S.slug) { S.slug = slug; S.qf = "all"; S.q = ""; S.icp = ""; S.company = null; S.tab = "people"; S.limit = 50; }
   S.showLog = false; store.set("view", view); if (slug) store.set("slug", slug); closeDrawer(); loadSearches(); render(); }
 $("#newbtn").onclick = () => go("new");
+$("#researchBtn").onclick = () => go("research");
 $("#creditsLink").onclick = () => go("credits");
 
 // ---------- new search ----------
@@ -719,10 +728,204 @@ async function showCredits(refresh){
   } catch (e) { if (S.view === "credits") { if (S.credData) credPaint(S.credData); else $("#view").innerHTML = `<div class="card bad">${esc(e.message).slice(0,300)}</div>`; } }
 }
 
+// ---------- profile messages ----------
+const R = { prompts: [], batches: [], cur: null, openItem: {}, timer: null, saveTimer: null };
+const R_STATUS = { queued: ["waiting", "b-soft"], researching: ["researching…", "b-warn"], writing: ["writing…", "b-warn"], done: ["done", "b-ok"], failed: ["failed", "b-bad"] };
+const R_DEPTH = { quick: "Quick: profile, 5 posts, 2 searches, 2 pages", standard: "Standard: + company, 8 posts, 4 searches + social sites, 5 pages", thorough: "Thorough: 15 posts, 6 searches, all sites, 9 pages" };
+
+async function showResearch(){
+  const v = $("#view");
+  v.innerHTML = `<div class="card"><div class="skel"></div></div>`;
+  const [p, b] = await Promise.all([api("/api/research/prompts"), api("/api/research/batches")]);
+  R.prompts = p.prompts; R.batches = b; R.starter = p.starter; R.current = p.current;
+  if (!R.cur || !R.batches.find(x => x.id === R.cur)) R.cur = R.batches[0]?.id || null;
+  v.innerHTML = `
+    <div class="card">
+      <h2>Profile messages</h2>
+      <p class="muted" style="margin:6px 0 0">Paste one or more LinkedIn profile links and tell Claude what to do (write an intro message, summarise the person, answer questions...). For each person the tool reads the LinkedIn profile, their recent posts, their company page and website, searches the web (Google-style and x.com / GitHub / Medium / YouTube / Substack) and reads the best pages, then your prompt is run on everything it found. Drafts only: nothing is sent.</p>
+      <label class="f">LinkedIn profiles <span class="muted small" style="font-weight:400">one per line (commas work too, up to 100)</span></label>
+      <textarea id="rUrls" placeholder="https://www.linkedin.com/in/someone&#10;https://www.linkedin.com/in/someone-else" style="min-height:110px"></textarea>
+      <div class="row" style="margin-top:6px"><div class="muted small" id="rCount" style="flex:3"></div><div style="flex:0"><label class="btn ghost sm" style="cursor:pointer">Load a .txt / .csv file<input type="file" id="rFile" accept=".txt,.csv,text/plain,text/csv" hidden></label></div></div>
+      <label class="f">System prompt <span class="muted small" style="font-weight:400">what Claude should do for each person</span></label>
+      <div class="toolbar" style="margin-bottom:8px">
+        <select id="rPick" style="flex:1 1 220px"></select>
+        <button class="btn ghost sm" id="rSave">Save prompt…</button>
+        <button class="btn ghost sm" id="rDel">Delete saved</button>
+        <button class="btn ghost sm" id="rStarter">Use the starter prompt</button>
+      </div>
+      <textarea id="rPrompt" class="mono" spellcheck="false"></textarea>
+      <div class="muted small" id="rSavedNote" style="margin-top:4px"></div>
+      <div class="row" style="margin-top:14px;align-items:flex-start">
+        <div><label class="f" style="margin-top:0">Research depth</label><select id="rDepth">${Object.entries(R_DEPTH).map(([k,t]) => `<option value="${k}" ${k==="standard"?"selected":""}>${esc(t)}</option>`).join("")}</select></div>
+        <div style="flex:0 1 230px"><label class="f" style="margin-top:0">Claude</label><select id="rModel"><option value="standard">Standard (Sonnet 5, low effort)</option><option value="deep">Deep (Opus, high effort)</option></select></div>
+      </div>
+      <div class="row" style="margin-top:14px"><div class="muted small" id="rEst" style="flex:3"></div><div style="flex:0"><button class="btn big" id="rGo">Research &amp; write</button></div></div>
+    </div>
+    <div id="rBatches"></div><div id="rDetail"></div>`;
+  bindResearchForm();
+  drawBatches();
+  await loadBatch();
+}
+
+function drawPicker(){
+  const cur = $("#rPrompt").value.trim();
+  const hit = R.prompts.find(x => x.text.trim() === cur);
+  $("#rPick").innerHTML = `<option value="">${R.prompts.length ? "Saved prompts…" : "No saved prompts yet"}</option>` +
+    R.prompts.map(x => `<option value="${esc(x.name)}" ${hit && hit.name === x.name ? "selected" : ""}>${esc(x.name)}</option>`).join("");
+  $("#rDel").disabled = !hit;
+  $("#rSavedNote").innerHTML = hit ? `<span class="ok">✓ Saved as “${esc(hit.name)}”.</span> It stays in this app until you delete it.`
+    : cur ? `Not saved under a name yet. It is still kept for next time as you type; use “Save prompt…” to keep it in your list.` : "";
+}
+
+async function bindResearchForm(){
+  $("#rPrompt").value = R.current || R.starter;
+  $("#rUrls").value = R.urls || "";
+  drawPicker();
+  const est = async () => {
+    const urls = $("#rUrls").value;
+    const e = await api("/api/research/estimate", {method: "POST", body: JSON.stringify({urls, depth: $("#rDepth").value})}).catch(() => null);
+    if (!e) return;
+    $("#rCount").innerHTML = (e.profiles ? `<b>${e.profiles}</b> profile${e.profiles === 1 ? "" : "s"} found` : "No profiles yet") +
+      (e.rejected.length ? ` · <span class="warn">ignored ${e.rejected.length} link(s) that are not linkedin.com/in/ profiles</span>` : "") +
+      (e.profiles > e.max ? ` · <span class="bad">max ${e.max} per batch</span>` : "");
+    $("#rEst").innerHTML = e.profiles ? `About <b>$${e.usd.toFixed(2)}</b> of Apify credit and roughly <b>${e.minutes} min</b> for ${e.profiles} profile${e.profiles === 1 ? "" : "s"} (Claude runs on your plan).` : "";
+  };
+  $("#rUrls").oninput = () => { R.urls = $("#rUrls").value; est(); }; $("#rDepth").onchange = est;
+  $("#rFile").onchange = async ev => { const f = ev.target.files[0]; if (!f) return; $("#rUrls").value = ($("#rUrls").value.trim() + "\n" + await f.text()).trim(); est(); ev.target.value = ""; };
+  $("#rPrompt").oninput = () => { drawPicker(); clearTimeout(R.saveTimer); const t = $("#rPrompt").value; R.saveTimer = setTimeout(() => api("/api/research/current", {method: "PUT", body: JSON.stringify({text: t})}).catch(() => {}), 900); };
+  $("#rPick").onchange = () => { const x = R.prompts.find(p => p.name === $("#rPick").value); if (x) { $("#rPrompt").value = x.text; $("#rPrompt").oninput(); } };
+  $("#rStarter").onclick = () => { $("#rPrompt").value = R.starter; $("#rPrompt").oninput(); };
+  $("#rSave").onclick = () => {
+    const text = $("#rPrompt").value.trim(); if (!text) return toast("Write the prompt first");
+    const hit = R.prompts.find(x => x.text.trim() === text);
+    $("#modalBody").innerHTML = `<h3>Save this prompt</h3><p class="muted">Give it a name; it will be in the list every time you open the lead finder. Using an existing name replaces that prompt.</p>
+      <input id="rName" value="${esc(hit ? hit.name : "")}" placeholder="e.g. Intro for founders" maxlength="80"><div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn ghost" id="mNo" style="flex:0">Cancel</button><button class="btn" id="mYes" style="flex:0">Save</button></div>`;
+    $("#modal").style.display = "grid"; $("#rName").focus();
+    $("#mNo").onclick = () => $("#modal").style.display = "none";
+    $("#mYes").onclick = async () => {
+      const name = $("#rName").value.trim(); if (!name) return;
+      const r = await api("/api/research/prompts", {method: "PUT", body: JSON.stringify({name, text})});
+      R.prompts = r.prompts; $("#modal").style.display = "none"; drawPicker(); toast("Prompt saved");
+    };
+  };
+  $("#rDel").onclick = async () => {
+    const hit = R.prompts.find(x => x.text.trim() === $("#rPrompt").value.trim()); if (!hit || !confirm(`Delete the saved prompt “${hit.name}”? The text stays in the box.`)) return;
+    R.prompts = (await api("/api/research/prompts?name=" + encodeURIComponent(hit.name), {method: "DELETE"})).prompts; drawPicker();
+  };
+  $("#rGo").onclick = async () => {
+    const urls = $("#rUrls").value.trim(), prompt = $("#rPrompt").value.trim();
+    if (!urls) return toast("Paste at least one LinkedIn profile link"); if (!prompt) return toast("Write the system prompt first");
+    $("#rGo").disabled = true;
+    try {
+      const r = await api("/api/research/batches", {method: "POST", body: JSON.stringify({urls, prompt, model: $("#rModel").value, depth: $("#rDepth").value})});
+      R.cur = r.batch; $("#rUrls").value = ""; R.urls = ""; est(); await loadBatches(); await loadBatch(); toast("Started");
+    } finally { $("#rGo").disabled = false; }
+  };
+  est();
+}
+
+const setHtml = (el, html) => { if (!el || el._h === html) return false; el._h = html; el.innerHTML = html; return true; };  // no rewrite = no flicker
+
+async function loadBatches(){ R.batches = await api("/api/research/batches"); drawBatches(); }
+function drawBatches(){
+  const el = $("#rBatches"); if (!el) return;
+  const rows = R.batches.map(b => { const c = b.counts, run = b.job;
+    return `<tr class="click" data-b="${b.id}" ${b.id === R.cur ? 'style="background:var(--soft)"' : ""}><td><b>${esc(b.name)}</b></td><td>${c.done || 0} / ${c.total} written${c.failed ? ` · <span class="bad">${c.failed} failed</span>` : ""}</td><td>${run ? '<span class="warn">● running</span>' : ""}</td><td class="muted small">${ago(b.created_at)}</td></tr>`; }).join("");
+  if (setHtml(el, `<div class="card"><h3 style="margin-bottom:8px">Your batches</h3>${rows ? `<table class="ctable"><tbody>${rows}</tbody></table>` : `<div class="muted">Nothing yet. Your batches stay here, with every message and the research behind it.</div>`}</div>`))
+    el.querySelectorAll("tr.click").forEach(tr => tr.onclick = () => { if (R.cur === +tr.dataset.b) return; R.cur = +tr.dataset.b; drawBatches(); loadBatch(); });
+}
+
+// The detail panel is built once per selected batch; polling then only swaps the parts whose data changed.
+function detailShell(){
+  return `<div class="card"><div id="rHead"></div>
+    <details id="rLog" style="margin-top:8px"><summary>Live log <span class="muted small" id="rLogState"></span></summary>
+      <pre class="log" id="rLogPre" style="max-height:320px">Loading…</pre></details>
+    <div id="rItems"></div></div>`;
+}
+async function refreshResearchLog(force){
+  const pre = $("#rLogPre"), box = $("#rLog"); if (!pre || !box || !(box.open || force) || !R.logJob) return;
+  const j = await api("/api/jobs/" + R.logJob).catch(() => null); if (!j || !$("#rLogPre")) return;
+  const near = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  const txt = j.log || "(nothing logged yet)";
+  if (pre._t !== txt) { pre._t = txt; pre.textContent = txt; if (near) pre.scrollTop = pre.scrollHeight; }
+  $("#rLogState").textContent = j.status === "running" ? "· running" : "· " + j.status;
+}
+
+async function loadBatch(){
+  const el = $("#rDetail"); if (!el) return;
+  if (!R.cur) { el.innerHTML = ""; el._h = null; R.shell = null; return; }
+  const b = await api("/api/research/batches/" + R.cur).catch(() => null);
+  if (!b || b.id !== R.cur) { if (!b) { R.cur = null; el.innerHTML = ""; R.shell = null; } return; }
+  if (R.shell !== R.cur || !$("#rHead")) {
+    R.shell = R.cur; el.innerHTML = detailShell(); R.logOpen = false;
+    $("#rLog").addEventListener("toggle", () => { if ($("#rLog").open) refreshResearchLog(true); });
+  }
+  const c = b.counts, running = !!b.job, pct = c.total ? Math.round(100 * ((c.done || 0) + (c.failed || 0)) / c.total) : 0;
+  const stale = b.items.some(i => i.stale);
+  R.logJob = b.job || b.last_job;
+  const head = `<div class="hdr"><div><h3>${esc(b.name)}</h3><div class="muted small">${esc(b.depth)} research · ${b.model === "deep" ? "Opus (deep)" : "Sonnet (standard)"} · ${c.done || 0} of ${c.total} written${c.failed ? `, ${c.failed} failed` : ""}</div></div>
+      <div class="acts">
+        ${running ? `<button class="btn ghost sm" id="bStop">Stop</button>` : `<button class="btn sm" id="bRun" ${(c.done || 0) === c.total ? "disabled" : ""} title="Do the people still waiting or failed">Continue / retry</button>
+        <button class="btn ghost sm" id="bRewrite" title="Write again for everyone with the prompt in the box above. The research is kept, so this costs nothing but Claude time.">Rewrite all with the prompt above</button>
+        <button class="btn ghost sm" id="bRefresh" title="Read LinkedIn, the web and pages again for everyone, then write again (spends Apify credit)">Research again</button>`}
+        <a class="btn ghost sm" href="/api/research/batches/${b.id}/csv">Download CSV</a>
+        ${running ? "" : `<button class="btn ghost sm" id="bDel">Delete</button>`}</div></div>
+    ${running ? `<div class="rbar"><i style="width:${Math.max(4, pct)}%"></i></div>` : ""}
+    ${stale ? `<div class="banner warn" style="margin-top:10px">Some messages were written with an earlier prompt (dashed). “Rewrite all with the prompt above” redoes them.</div>` : ""}
+    <details style="margin-top:8px"><summary>The prompt this batch uses</summary><pre class="log" style="max-height:220px">${esc(b.prompt)}</pre></details>`;
+  if (setHtml($("#rHead"), head)) bindHead(b);
+  if (setHtml($("#rItems"), b.items.map(itemCard).join(""))) bindItems(b);
+  $("#rLog").style.display = R.logJob ? "" : "none";
+  await refreshResearchLog();
+  clearTimeout(R.timer);
+  if (running || c.active) R.timer = setTimeout(async () => { if (S.view === "research") { await loadBatches(); await loadBatch(); } }, 2500);
+}
+
+function itemCard(i){
+  const [label, cls] = R_STATUS[i.status] || [i.status, "b-soft"];
+  const who = i.name || (i.identity && i.identity.name) || i.slug;
+  const open = R.openItem[i.id];
+  return `<div class="rcard" data-i="${i.id}">
+    <div class="rtop"><div><div class="pname"><a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(who)}</a> <span class="badge ${cls}">${label}</span></div>
+      <div class="sub" style="white-space:normal">${esc(i.headline || (i.identity && [i.identity.title, i.identity.company].filter(Boolean).join(" at ")) || i.url)}</div></div>
+      <div class="row" style="flex:0;gap:6px;flex-wrap:nowrap">${i.output ? `<button class="btn sm" data-copy="${i.id}">Copy</button>` : ""}
+      ${["done", "failed"].includes(i.status) ? `<button class="btn ghost sm" data-again="${i.id}" title="Write again for this person with the prompt in the box above (research kept)">Rewrite</button>` : ""}</div></div>
+    ${i.error ? `<div class="banner warn" style="margin:10px 0 0">${esc(i.error)}</div>` : ""}
+    ${i.output ? `<div class="rout ${i.stale ? "stale" : ""}">${esc(i.output)}</div>` : ""}
+    ${i.own_prompt ? `<div class="muted small">Written with its own prompt (not the batch's). “Rewrite all” makes everyone use the same one.</div>` : ""}
+    ${i.steps ? `<details data-det="${i.id}" ${open ? "open" : ""}><summary>What was found (${(i.sources || []).length} sources)</summary><div class="dsec" id="det${i.id}">${open ? "Loading…" : ""}</div></details>` : ""}
+  </div>`;
+}
+
+function bindHead(b){
+  const post = async (path, body) => { await api(path, {method: "POST", body: JSON.stringify(body || {})}); await loadBatches(); await loadBatch(); };
+  const withPrompt = extra => ({prompt: $("#rPrompt")?.value.trim(), model: $("#rModel")?.value, ...extra});
+  $("#bStop")?.addEventListener("click", () => post(`/api/research/batches/${b.id}/stop`));
+  $("#bRun")?.addEventListener("click", () => post(`/api/research/batches/${b.id}/run`));
+  $("#bRewrite")?.addEventListener("click", () => { if (!$("#rPrompt").value.trim()) return toast("The prompt box is empty"); post(`/api/research/batches/${b.id}/run`, withPrompt({regenerate: true})); });
+  $("#bRefresh")?.addEventListener("click", () => { if (confirm("Read everything again for every person? This spends Apify credit.")) post(`/api/research/batches/${b.id}/run`, {refresh: true}); });
+  $("#bDel")?.addEventListener("click", async () => { if (!confirm("Delete this batch and its messages?")) return; await api(`/api/research/batches/${b.id}`, {method: "DELETE"}); R.cur = null; await loadBatches(); await loadBatch(); });
+}
+
+function bindItems(b){
+  const post = async (path, body) => { await api(path, {method: "POST", body: JSON.stringify(body || {})}); await loadBatches(); await loadBatch(); };
+  document.querySelectorAll("[data-copy]").forEach(btn => btn.onclick = () => copy(b.items.find(i => i.id === +btn.dataset.copy).output, "Message"));
+  document.querySelectorAll("[data-again]").forEach(btn => btn.onclick = () => { if (!$("#rPrompt").value.trim()) return toast("The prompt box is empty"); post(`/api/research/batches/${b.id}/run`, {prompt: $("#rPrompt").value.trim(), regenerate: true, item: +btn.dataset.again}); });
+  document.querySelectorAll("details[data-det]").forEach(d => d.addEventListener("toggle", async () => {
+    const id = +d.dataset.det; R.openItem[id] = d.open; if (!d.open) return;
+    const box = $("#det" + id), it = await api("/api/research/items/" + id);
+    box.innerHTML = `<h4>Steps</h4>${it.steps.map(s => `<div class="steprow"><span class="${s.ok ? "ok" : "bad"}">${s.ok ? "✓" : "✗"}</span><span>${esc(s.step)}<br><span class="muted">${esc(s.tool)}</span></span><span>${esc(s.detail)}</span></div>`).join("")}
+      <h4 style="margin-top:12px">Sources</h4><div class="rsrc">${it.sources.map(x => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.label || x.url)}</a>`).join("") || '<span class="muted">none</span>'}</div>
+      <details style="margin-top:10px"><summary>The exact research text Claude was given</summary><pre class="log" style="max-height:50vh">${esc(it.research_text || "")}</pre></details>`;
+  }));
+  document.querySelectorAll("details[data-det][open]").forEach(d => d.dispatchEvent(new Event("toggle")));   // reopen after a refresh
+}
+
 async function render(){
   const v = $("#view");
   try {
     if (S.view === "credits") { await showCredits(); return; }
+    if (S.view === "research") { await showResearch(); return; }
     if (S.view === "search" && S.slug && S.searches.find(s => s.slug === S.slug)) { v.innerHTML = await viewSearch(); await bindSearch(); return; }
     v.innerHTML = viewNew(); bindNew();
   } catch (e) { v.innerHTML = `<div class="card bad">${esc(e.message).slice(0,300)}</div>`; }

@@ -437,6 +437,31 @@ def cmd_credits(a, con):
          "used_this_month_by_tool": {r["provider"]: r["used"] for r in month}})
 
 
+def cmd_research_profiles(a, con):
+    """Research LinkedIn profiles and write a message / answer for each from a system prompt (web UI: Profile
+    messages). Either --batch N (made in the UI) or --url ... --prompt-file F to make one here."""
+    from . import research
+    if a.url:
+        urls, rejected = research.parse_urls(" ".join(a.url))
+        if not a.prompt_file:
+            raise SystemExit("--url needs --prompt-file (the system prompt)")
+        bid = research.create_batch(con, urls, open(a.prompt_file, encoding="utf-8").read(), a.model, a.depth)
+    elif a.batch:
+        bid = a.batch
+        if not con.execute("SELECT 1 FROM research_batches WHERE id=?", (bid,)).fetchone():
+            raise SystemExit(f"no batch {bid}")
+    else:
+        raise SystemExit("give --batch N, or --url ... with --prompt-file")
+    con.close()
+    research.run_batch(bid, only_item=a.item, regenerate=a.regenerate, refresh=a.refresh,
+                       log=lambda m: print(m, flush=True))
+    if a.json or sys.stdout.isatty():   # the web UI's job log gets only the progress lines
+        c = db.connect()
+        out({"batch": bid, "items": [research.item_view(c, r) for r in
+                                     c.execute("SELECT * FROM research_items WHERE batch_id=? ORDER BY id", (bid,))]})
+        c.close()
+
+
 def cmd_export(a, con):
     from .export import export
     ind = db.get_industry(con, a.industry)
@@ -586,6 +611,15 @@ def main(argv=None):
     add("credits", cmd_credits)
     add("pipeline", cmd_pipeline, IND, (["--emails"], {"type": int}), (["--model"], {}),
         (["--from-stage"], {"choices": ["persona", "research", "evidence", "attendees", "customers", "linkedin", "web", "verify", "emails", "export", "summary"]}))
+    add("research-profiles", cmd_research_profiles, (["--batch"], {"type": int}),
+        (["--url"], {"nargs": "*", "help": "LinkedIn profile links (make a new batch)"}),
+        (["--prompt-file"], {"help": "text file with the system prompt (for --url)"}),
+        (["--model"], {"choices": ["standard", "deep"], "default": "standard"}),
+        (["--depth"], {"choices": ["quick", "standard", "thorough"], "default": "standard"}),
+        (["--item"], {"type": int, "help": "only this item id"}),
+        (["--regenerate"], {"action": "store_true", "help": "write again with the batch's prompt (research kept)"}),
+        (["--refresh"], {"action": "store_true", "help": "research again too"}),
+        (["--json"], {"action": "store_true", "help": "print the results as JSON when piped (always on in a terminal)"}))
     add("ui", cmd_ui, (["--port"], {"type": int, "default": 8787}))
     add("export", cmd_export, IND, (["--min-shows"], {"type": int, "default": None}))
     add("sync-tracker", cmd_sync_tracker, IND)

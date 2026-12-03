@@ -168,9 +168,9 @@ def _read_profiles(urls, key, log=None):
     return rows
 
 
-def profiles_apify(urls, con=None, log=None):
-    """{slug: profile} for urls. Free-plan keys read in runs of 10; an error row from the actor is raised with its
-    own message (never counted as 'no profiles found')."""
+def profile_rows_apify(urls, con=None, log=None):
+    """Raw profile rows (every field the reader returns) for urls. Free-plan keys read in runs of 10; an error row
+    from the actor is raised with its own message (never counted as 'no profiles found')."""
     ks = keys.usable("apify", con)
     if not ks:
         raise ProviderBusy("apify: no usable key")
@@ -193,6 +193,12 @@ def profiles_apify(urls, con=None, log=None):
             last = e
     if items is None:
         raise last or ProviderBusy("apify: all keys busy")
+    return items or []
+
+
+def profiles_apify(urls, con=None, log=None):
+    """{slug: profile} for urls: the few fields the lead finder needs (see profile_rows_apify for everything)."""
+    items = profile_rows_apify(urls, con=con, log=log)
     out = {}
     for it in items or []:
         loc = (it.get("location") or {}).get("parsed") or {}
@@ -214,6 +220,20 @@ def profile_brightdata(url):
 
 
 def _profile_brightdata(url, key):
+    it = _bd_profile_item(url, key)
+    cur = it.get("current_company") or {}
+    return {"name": it.get("name"), "headline": it.get("position"),
+            "company": cur.get("name") or it.get("current_company_name"), "title": cur.get("title"),
+            "country": None, "country_code": it.get("country_code"), "city": it.get("city"),
+            "url": it.get("url"), "source": "brightdata"}
+
+
+def profile_brightdata_raw(url):
+    """Everything Bright Data's profile dataset returns for one URL."""
+    return keys.run("brightdata", lambda k: _bd_profile_item(url, k))
+
+
+def _bd_profile_item(url, key):
     r = requests.post("https://api.brightdata.com/datasets/v3/scrape", timeout=90,
                       params={"dataset_id": "gd_l1viktl72bvl7bjuj0", "format": "json"},
                       headers=_bd_headers(key), json=[{"url": url}])
@@ -224,12 +244,7 @@ def _profile_brightdata(url, key):
     if not r.ok:
         raise ProviderError(f"brightdata HTTP {r.status_code}: {r.text[:200]}")
     data = r.json()
-    it = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
-    cur = it.get("current_company") or {}
-    return {"name": it.get("name"), "headline": it.get("position"),
-            "company": cur.get("name") or it.get("current_company_name"), "title": cur.get("title"),
-            "country": None, "country_code": it.get("country_code"), "city": it.get("city"),
-            "url": it.get("url"), "source": "brightdata"}
+    return data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
 
 
 def check_profiles(urls, batch=25, on_batch=None, con=None, log=None):
@@ -281,6 +296,39 @@ def search_posts(queries, max_posts=50, posted_after=None):
              "author_url": (it.get("author") or {}).get("linkedinUrl"),
              "content": it.get("content"), "url": it.get("linkedinUrl"),
              "posted_at": (it.get("postedAt") or {}).get("date")} for it in items or []]
+
+
+def _good_rows(items, who):
+    """Rows without an error. Apify actors answer a refused request (free-plan cap, private or missing profile)
+    with an error row and a successful run: when that is ALL there is, raise its message instead of returning
+    'nothing found'."""
+    items = [x for x in (items or []) if isinstance(x, dict)]
+    good = [x for x in items if not x.get("error")]
+    if not good and items:
+        raise ProviderError(f"{who} answered: {str(items[0].get('error'))[:200]}")
+    return good
+
+
+PROFILE_POSTS_ACTOR = "harvestapi~linkedin-profile-posts"
+COMPANY_ACTOR = "harvestapi~linkedin-company"
+
+
+def profile_posts(url, max_posts=8, within="year"):
+    """The person's own recent posts (and reposts), newest first. Pay-per-event, ~$0.002 per post (checked
+    2026-12-03). Raw rows; reactions and comments are not read."""
+    if not apify_available():
+        raise ProviderBusy("APIFY_TOKEN not set")
+    body = {"targetUrls": [url], "maxPosts": max_posts, "postedLimit": within, "scrapeReactions": False,
+            "scrapeComments": False}
+    return _good_rows(_apify(PROFILE_POSTS_ACTOR, body), "the LinkedIn posts reader (Apify)")
+
+
+def company_page(url):
+    """A company's LinkedIn page (description, website, size, specialities). ~$0.004 per page."""
+    if not apify_available():
+        raise ProviderBusy("APIFY_TOKEN not set")
+    rows = _good_rows(_apify(COMPANY_ACTOR, {"companies": [url]}), "the LinkedIn company reader (Apify)")
+    return rows[0] if rows else None
 
 
 # LinkedIn people search (harvestapi~linkedin-profile-search, input names from the actor's OpenAPI spec, 2026-11-18).

@@ -38,6 +38,32 @@ on the same industry continues where it stopped.
   web search.
 - Runs on this laptop only (localhost).
 
+## Profile messages (research a person, write a message)
+Separate from the searches: **✉ Profile messages** in the sidebar (`./lf ui`).
+1. Paste one or more LinkedIn profile links (one per line; a CSV/txt file works too; up to 100 per batch).
+2. Write the **system prompt**: what Claude should do for each person (an intro message, a summary, answers to
+   questions...). **Save prompt…** puts it in a named list stored in `data/leads.db`; the text you are typing is also
+   kept as you type, so reopening the lead finder never empties the box.
+3. Pick a research depth and **Research & write**. For every person the tool collects, using the keys you already have:
+   - the **LinkedIn profile** (about, every job, education, skills, awards, recommendations) and their **own recent
+     posts**: Apify (Bright Data if Apify is out), no LinkedIn login;
+   - their **company**: its LinkedIn page, then the company website and its /about page;
+   - a **web search** (TinySearch / Serper; OpenSERP only when those are busy): their name with the employer, then
+     interviews, talks, news and articles, then x.com, GitHub, Medium, YouTube and Substack;
+   - the **best hits, read as full pages** (direct, TinyFetch, OpenSERP, then Firecrawl within its budget). A page is
+     used only if the person's full name is on it and the employer matches; same-name strangers are dropped and
+     weaker hits are marked UNVERIFIED for Claude. People-data sellers (ZoomInfo, RocketReach...) are never used.
+4. Each person gets a card with Claude's answer, a **Copy** button, and **What was found**: every step and whether it
+   worked, every source link, and the exact research text Claude was given. Nothing is ever sent.
+   - **Rewrite all with the prompt above** writes again with a new prompt and reuses the research (no credit spent);
+     **Research again** re-reads everything. A person with no readable profile and no verified web hit fails with the
+     reason instead of getting an invented message.
+   - The prompt is Claude's system prompt; the research arrives as the user message, marked as untrusted web text.
+   Cost (estimates from Apify's per-item prices; a real 3-person *thorough* batch used $0.104, i.e. $0.035 each):
+   about $0.015 / $0.025 / $0.04 of Apify credit per person (quick / standard / thorough) plus Claude on your plan. Research is cached (profile 7 days, posts 3, company 14), so repeating a person is free.
+CLI: `./lf research-profiles --url <links...> --prompt-file prompt.txt [--depth quick|standard|thorough] [--model standard|deep]`,
+or `--batch N` for one made in the UI (`--regenerate`, `--refresh`, `--item ID`). Tests: `tests/test_research.py`.
+
 ## The Excel file
 | Sheet | What's in it |
 |---|---|
@@ -76,7 +102,7 @@ change; `--apply` writes it. It cleans titles, locations and headline-shaped com
 "– Present" as the current role, and flags people whose excerpt shows they moved ("now at X") or only a past job at
 the company ("left X?"). Flagged people drop out of the results list and the email step; nothing is deleted.
 Tests: `./env/bin/python tests/test_core.py` (also test_pipeline, test_firecrawl, test_events, test_keys, test_phase2,
-test_showposts).
+test_showposts, test_research).
 
 Show posts (`attendees` step, `./lf show-posts --show <id>`): LinkedIn posts about up to 3 core shows from the last
 2 years (relevance-sorted, so older editions are reachable; a post goes to whichever of the search's shows it names and
